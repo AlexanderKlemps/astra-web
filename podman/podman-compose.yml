@@ -1,0 +1,26 @@
+version: "3.8"
+x-podman:
+  in_pod: false
+services:
+  api:
+    platform: linux/amd64
+    image: localhost/astra-web-api:podman
+    build:
+      context: ..
+      dockerfile: podman/api.Containerfile
+      args:
+        BASE_IMAGE: ${ASTRA_BASE_IMAGE:-localhost/astra-web-base:py314}
+    environment:
+      API_KEY: ${ASTRA_API_KEY:?Set ASTRA_API_KEY in your shell or Podman profile}
+      ASTRA_BINARY_PATH: /opt/astra
+      OMPI_MCA_plm: "^rsh"
+      ASTRA_MAX_CONCURRENT_JOBS: ${ASTRA_MAX_CONCURRENT_JOBS:-1}
+      ASTRA_MAX_MPI_PROCESSES: ${ASTRA_MAX_MPI_PROCESSES:-1}
+      GENERATOR_DATA_PATH: /data/generator
+      SIMULATION_DATA_PATH: /data/simulation
+    networks:
+      - astra
+    restart: unless-stopped
+networks:
+  astra:
+    driver: bridge

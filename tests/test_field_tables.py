@@ -116,7 +116,10 @@ def test_tws_defaults_to_reference_cell_count(settings):
     assert "C_numb" not in ordinary.to_ini()
 
 
-@pytest.mark.parametrize("settings", [{"cell_count": 6}, {"C_numb": 6}, {"cell_count": 6.0}])
+@pytest.mark.parametrize("settings", [
+    {"cell_count": 6}, {"C_numb": 6}, {"cell_count": 6.0},
+    {"phase_advance": 6}, {"cell_count": 6, "phase_advance": 6},
+])
 def test_tws_cell_count_can_be_overridden(settings):
     cavity = Cavity(id=2, field_table={**SAMPLES, "traveling_wave": HEADER}, **settings)
     assert cavity.C_numb == 6

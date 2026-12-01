@@ -129,6 +129,26 @@ def test_reference_particle_check_request_is_exported(tmp_path):
     assert "check_ref_part = false" in run_file.read_text()
 
 
+def test_screen_positions_are_sorted_when_parsing_request(tmp_path):
+    status, _, data = put_simulation({'output_specs': {'z_stop': 3, 'screen_positions': [2.5, 1.25]}})
+    assert status == 200, data
+    ini = next(tmp_path.glob('*/run.in')).read_text()
+    assert 'Screen(1) = 1.25' in ini
+    assert 'Screen(2) = 2.5' in ini
+
+
+@pytest.mark.parametrize('output_specs', [
+    {'screen_positions': [2]},
+    {'screen_positions': [.5], 'generate_complete_particle_output': False},
+    {'screen_positions': ['invalid']},
+])
+def test_invalid_screens_return_422_without_creating_run(tmp_path, output_specs):
+    status, _, data = put_simulation({'output_specs': output_specs})
+    assert status == 422
+    assert data['detail'][0]['loc'][:3] == ['body', 'output_specs', 'screen_positions']
+    assert not list(tmp_path.iterdir())
+
+
 @pytest.mark.parametrize("n, m", [(1.0, 3.0), (-1.0, 3.0), ("1.0", "3.0")])
 def test_integral_tws_modes_are_converted_when_parsing_request(n, m, monkeypatch, tmp_path):
     parsed_modes = []
@@ -149,3 +169,28 @@ def test_integral_tws_modes_are_converted_when_parsing_request(n, m, monkeypatch
     assert all(type(value) is int for value in parsed_modes)
     field_map = next(tmp_path.glob("*/TWS_C1_E.dat"))
     assert field_map.read_text().splitlines()[0] == f"0.1 0.9 {parsed_modes[0]} {parsed_modes[1]}"
+
+
+@pytest.mark.parametrize('geometry', [
+    {'entrance_point_1': [.02, 1], 'entrance_point_2': [-.02, 1],
+     'exit_point_1': [.02, 1.1], 'exit_point_2': [-.02, 1.1]},
+    {'length': .1, 'center': [0, 1.05], 'half_width': .02},
+])
+def test_dipole_request_exports_complex_geometry(tmp_path, geometry):
+    status, _, data = put_simulation({'dipoles': [{
+        **geometry, 'type': 'horizontal', 'field_strength': .001,
+        'fringe_taper_lengths': [.005, .005],
+    }]})
+    assert status == 200, data
+    text = next(tmp_path.glob('*/run.in')).read_text()
+    assert '&DIPOLE\n    LDipole = true' in text
+    assert 'D1(1) = (0.02, 1.0)' in text
+    assert 'D_Gap(2,1) = 0.005' in text
+
+
+def test_bad_dipole_geometry_returns_422_without_creating_run(tmp_path):
+    status, _, data = put_simulation({'dipoles': [{}]})
+    assert status == 422
+    assert any(error['loc'] == ['body', 'dipoles', 0] and
+               'four corner points' in error['msg'] for error in data['detail'])
+    assert not list(tmp_path.iterdir())

@@ -188,3 +188,6 @@ fabric.properties
 
 # Local production credentials
 production.env
+
+# Local Podman profiles; templates end in .example.
+podman/*.env

@@ -1,0 +1,10 @@
+services:
+  api:
+    command: ["--reload"]
+    ports:
+      - "${ASTRA_DEV_HTTP_BIND:-127.0.0.1}:${ASTRA_DEV_HTTP_PORT:-8082}:8080"
+    volumes:
+      - ../astra_web:/app/astra_web
+      - ../data:/app/data
+    environment:
+      WATCHFILES_FORCE_POLLING: "true"

@@ -1,5 +1,6 @@
 from .tables import ApertureTable, FieldTable
 from typing import Any, Literal, Self
+from math import isfinite
 from pydantic import (AliasChoices, Field, ConfigDict, FiniteFloat, computed_field,
                       field_validator, model_serializer, model_validator)
 from astra_web.decorators.decorators import ini_exportable
@@ -76,7 +77,7 @@ class Cavity(Module):
     C_numb: int | None = Field(
         default=None,
         gt=0,
-        validation_alias=AliasChoices('phase_advance', 'cell_count'),
+        validation_alias=AliasChoices('cell_count', 'phase_advance'),
         description='Number of traveling-wave cells, excluding input and output coupler cells. '
                     'For traveling-wave field tables, omitted or null values use 120 cells '
                     '(the reference setup); override this for other cavity lengths. '
@@ -203,6 +204,140 @@ class Quadrupole(Module):
     @property
     def z_0(self):
         return self.Q_pos
+
+
+class Dipole(Module):
+    """ASTRA analytical dipole, also usable as a finite-length steering corrector."""
+
+    id: int | None = Field(default=None, gt=0, exclude=True)
+    D_Type: Literal['horizontal', 'vertical'] = Field(
+        default='horizontal', validation_alias='type',
+        description='Bending plane: horizontal (x-z) or vertical (y-z).'
+    )
+    length: FiniteFloat | None = Field(
+        default=None, gt=0, exclude=True,
+        description='Rectangular geometry: longitudinal distance between entrance and exit faces [m]. '
+                    'Requires center; cannot be combined with explicit corner points.'
+    )
+    center: tuple[FiniteFloat, FiniteFloat] | None = Field(
+        default=None, exclude=True,
+        description='Rectangular geometry: [transverse, z] center [m], before offsets and rotations. '
+                    'Transverse means x for horizontal bending and y for vertical bending.'
+    )
+    half_width: FiniteFloat | None = Field(
+        default=None, gt=0, exclude=True,
+        description='Rectangular transverse field-region half-width [m]. Omitted/null uses 1.0 m '
+                    '(API convenience default). This bounds field calculation, not a physical aperture.'
+    )
+    D1: tuple[FiniteFloat, FiniteFloat] | None = Field(
+        default=None,
+        validation_alias='entrance_point_1',
+        description='First entrance-edge point [transverse, z] in metres (ASTRA D1).'
+    )
+    D2: tuple[FiniteFloat, FiniteFloat] | None = Field(
+        default=None,
+        validation_alias='entrance_point_2',
+        description='Second entrance-edge point [transverse, z] in metres (ASTRA D2).'
+    )
+    D3: tuple[FiniteFloat, FiniteFloat] | None = Field(
+        default=None,
+        validation_alias='exit_point_1',
+        description='First exit-edge point [transverse, z] in metres (ASTRA D3); connects to D1.'
+    )
+    D4: tuple[FiniteFloat, FiniteFloat] | None = Field(
+        default=None,
+        validation_alias='exit_point_2',
+        description='Second exit-edge point [transverse, z] in metres (ASTRA D4); connects to D2.'
+    )
+    D_Gap: tuple[FiniteFloat, FiniteFloat] | None = Field(
+        default=None, validation_alias='fringe_taper_lengths',
+        description='Positive entrance/exit fringe taper parameters [m], not full field extents. '
+                    'Omitted or null uses ASTRA defaults (0.05 m each).'
+    )
+    D_strength: FiniteFloat | None = Field(
+        default=None, validation_alias='field_strength',
+        description='Signed dipole field [T]; omitted or null uses ASTRA default 0.0.'
+    )
+    D_radius: FiniteFloat | None = Field(
+        default=None, validation_alias='bending_radius',
+        description='Signed bending radius [m]. Nonzero values override field_strength; '
+                    'ASTRA derives the field from the reference-particle energy. '
+                    'Zero, omitted or null uses field_strength.'
+    )
+    D_xoff: FiniteFloat | None = Field(default=None, validation_alias='x_offset', description='Horizontal offset [m]; ASTRA default 0.')
+    D_yoff: FiniteFloat | None = Field(default=None, validation_alias='y_offset', description='Vertical offset [m]; ASTRA default 0.')
+    D_zoff: FiniteFloat | None = Field(default=None, validation_alias='z_offset', description='Longitudinal offset [m]; ASTRA default 0.')
+    D_xrot: FiniteFloat | None = Field(default=None, validation_alias='xz_rotation', description='Rotation in x-z plane [rad], about the four-point average; ASTRA default 0.')
+    D_yrot: FiniteFloat | None = Field(default=None, validation_alias='yz_rotation', description='Rotation in y-z plane [rad], about the four-point average; ASTRA default 0.')
+    D_zrot: FiniteFloat | None = Field(default=None, validation_alias='xy_rotation', description='Rotation in x-y plane [rad], about the four-point average; ASTRA default 0.')
+
+    @field_validator('D_Type', mode='before')
+    @classmethod
+    def normalize_type(cls, value):
+        return value.lower() if isinstance(value, str) else value
+
+    @model_validator(mode='after')
+    def validate_geometry(self) -> Self:
+        explicit = (self.D1, self.D2, self.D3, self.D4)
+        rectangular = any(value is not None for value in (self.length, self.center, self.half_width))
+        if rectangular:
+            if any(point is not None for point in explicit):
+                raise ValueError('Use length/center or explicit corner points, not both')
+            if self.length is None or self.center is None:
+                raise ValueError('Rectangular dipoles require both length and center')
+        elif any(point is None for point in explicit):
+            raise ValueError('Provide all four corner points or both length and center')
+        d1, d2, d3, d4 = self.corner_points
+        if not all(isfinite(value) for point in (d1, d2, d3, d4) for value in point):
+            raise ValueError('Derived dipole corner coordinates must be finite')
+        # Boundary order is D1 -> D2 -> D4 -> D3, not numerical order.
+        points = [d1, d2, d4, d3]
+        turns = []
+        for index in range(4):
+            a, b, c = (points[(index + offset) % 4] for offset in range(3))
+            turns.append((b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]))
+        if not (all(turn > 0 for turn in turns) or all(turn < 0 for turn in turns)):
+            raise ValueError('Dipole points must form a nondegenerate convex boundary in D1, D2, D4, D3 order')
+        if self.D_Gap is not None and any(gap <= 0 for gap in self.D_Gap):
+            raise ValueError('fringe_taper_lengths must both be positive')
+        return self
+
+    @property
+    def corner_points(self) -> tuple:
+        if self.length is None or self.center is None:
+            return self.D1, self.D2, self.D3, self.D4
+        transverse, z = self.center
+        width = self.half_width if self.half_width is not None else 1.0
+        entrance, exit = z - self.length / 2, z + self.length / 2
+        return ((transverse + width, entrance), (transverse - width, entrance),
+                (transverse + width, exit), (transverse - width, exit))
+
+    @property
+    def z_0(self) -> float:
+        # Used only for deterministic input ordering; ASTRA applies rotations.
+        return min(point[1] for point in self.corner_points) + (self.D_zoff or 0.0)
+
+    def ser_model(self) -> dict[str, Any]:
+        values = super().ser_model()
+        for name, point in zip(('D1', 'D2', 'D3', 'D4'), self.corner_points):
+            values[f'{name}({self.id})'] = point
+        values.pop(f'D_Gap({self.id})', None)
+        if self.D_Gap is not None:
+            for edge, gap in enumerate(self.D_Gap, start=1):
+                values[f'D_Gap({edge},{self.id})'] = gap
+        return values
+
+    def to_ini(self) -> str:
+        lines = []
+        for key, value in self.ser_model().items():
+            if isinstance(value, tuple):
+                encoded = f'({value[0]}, {value[1]})'
+            elif isinstance(value, str):
+                encoded = f"'{value}'"
+            else:
+                encoded = str(value)
+            lines.append(f'    {key} = {encoded}\n')
+        return ''.join(lines)
 
 
 class Aperture(Module):

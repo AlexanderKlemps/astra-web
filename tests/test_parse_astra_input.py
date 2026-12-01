@@ -139,7 +139,8 @@ def test_end_terminators_and_double_quoted_strings():
 
 
 @pytest.mark.parametrize("extra, message", [
-    ("&DIPOLE LDipole = true /", "Namelists not supported"),
+    ("&LASER /", "Namelists not supported"),
+    ("&DIPOLE LDipole = true /", "no module settings"),
     ("&OUTPUT UnknownSetting = 1 /", "not supported by the REST API"),
     ("&CHARGE L2D_3D = false, z_trans = 1 /", "conflicts with z_trans"),
     ("&CHARGE L2D_3D = true /", "conflicts with z_trans"),
@@ -188,6 +189,26 @@ def test_precision_setting_can_be_converted_without_reference_setting(tmp_path):
     payload = converter.convert_input(source)
     assert payload["output_specs"] == {"high_accuracy": False}
     assert simulation_io.SimulationOutputSpecification(**payload["output_specs"]).RefS is True
+
+
+def test_screen_positions_convert_and_round_trip(astra_input, tmp_path, monkeypatch):
+    astra_input.write_text(astra_input.read_text().replace(
+        'ZSTOP = 3.2', 'ZSTOP = 3.2, Screen(9)=2.5, Screen(2)=1.25, Screen(3)=2.5',
+    ))
+    payload = converter.convert_input(astra_input)
+    assert payload['output_specs']['screen_positions'] == [1.25, 2.5]
+    monkeypatch.setattr(simulation_io, 'SIMULATION_DATA_PATH', str(tmp_path))
+    request = simulation_io.SimulationInput.model_validate(payload)
+    request.write_to_disk()
+    restored = converter.convert_input(Path(request.input_filename))
+    assert restored['output_specs']['screen_positions'] == [1.25, 2.5]
+
+
+@pytest.mark.parametrize('setting', ['Screen=1', 'Screen(0)=1'])
+def test_screens_require_positive_explicit_indices(astra_input, setting):
+    astra_input.write_text(astra_input.read_text().replace('ZSTOP = 3.2', f'ZSTOP = 3.2, {setting}'))
+    with pytest.raises(converter.ConversionError, match='positive'):
+        converter.convert_input(astra_input)
 
 
 @pytest.mark.parametrize("contents", ["", "0 1 2", "0 nan", "0 nope"])
@@ -359,3 +380,71 @@ def test_global_rf_phase_import(astra_input, monkeypatch, tmp_path):
     monkeypatch.setattr(simulation_io, 'SIMULATION_DATA_PATH', str(tmp_path))
     request = simulation_io.SimulationInput.model_validate(payload)
     assert 'Phi(0) = -37.18' in request.write_to_disk()
+
+
+DIPOLE_INPUT = """
+&NEWRUN Distribution = 'beam.ini' /
+&DIPOLE
+    LDipole = true, Loop = false
+    D_Type(3) = 'vertical'
+    D1(3) = (1D0, .6D0), D2(3) = (-1, .9)
+    D3(3) = (1, 1.4), D4(3) = (-1.3, 1.2)
+    D_Gap(1,3) = .02, D_Gap(2,3) = .03
+    D_strength(3) = -.001, D_zoff(3) = 1.0
+/
+"""
+
+
+def test_dipole_import_and_export_round_trip(tmp_path, monkeypatch):
+    source = tmp_path / 'dipole.in'
+    source.write_text(DIPOLE_INPUT)
+    payload = converter.convert_input(source)
+    assert payload['dipoles'][0]['entrance_point_1'] == (1., .6)
+    assert payload['dipoles'][0]['fringe_taper_lengths'] == (.02, .03)
+    assert payload['dipoles'][0]['field_strength'] == -.001
+    runs = tmp_path / 'runs'
+    runs.mkdir()
+    monkeypatch.setattr(simulation_io, 'SIMULATION_DATA_PATH', str(runs))
+    request = simulation_io.SimulationInput.model_validate_json(json.dumps(payload))
+    ini = request.write_to_disk()
+    assert 'D1(1) = (1.0, 0.6)' in ini
+    assert 'D_Gap(2,1) = 0.03' in ini
+    restored = simulation_io.SimulationInput.model_validate(converter.convert_input(Path(request.input_filename)))
+    assert restored.to_ini() == ini
+
+
+def test_dipole_import_uses_default_for_missing_edge_gap(tmp_path):
+    source = tmp_path / 'dipole.in'
+    source.write_text(DIPOLE_INPUT.replace(', D_Gap(2,3) = .03', ''))
+    assert converter.convert_input(source)['dipoles'][0]['fringe_taper_lengths'] == (.02, .05)
+
+
+@pytest.mark.parametrize('before,after', [
+    ('D_Gap(1,3)', 'D_Gap(3,3)'), ('D_Gap(1,3)', 'D_Gap(3)'),
+    ('Loop = false', 'Loop = true'),
+])
+def test_invalid_or_unsupported_dipole_settings_are_rejected(tmp_path, before, after):
+    source = tmp_path / 'dipole.in'
+    source.write_text(DIPOLE_INPUT.replace(before, after))
+    with pytest.raises(converter.ConversionError):
+        converter.convert_input(source)
+
+
+def test_disabled_dipoles_can_be_omitted_from_conversion(tmp_path):
+    source = tmp_path / 'dipole.in'
+    source.write_text("&NEWRUN Distribution = 'beam.ini' / &DIPOLE LDipole = false /")
+    assert converter.convert_input(source)['dipoles'] == []
+
+
+def test_rectangular_dipole_exports_and_imports_as_equivalent_corners(tmp_path, monkeypatch):
+    monkeypatch.setattr(simulation_io, 'SIMULATION_DATA_PATH', str(tmp_path))
+    request = simulation_io.SimulationInput(dipoles=[{
+        'length': .1, 'center': [0, 1.05], 'half_width': .02,
+        'type': 'vertical', 'field_strength': .001,
+    }])
+    request.write_to_disk()
+    restored = simulation_io.SimulationInput.model_validate(converter.convert_input(Path(request.input_filename)))
+    assert restored.dipoles[0].corner_points == request.dipoles[0].corner_points
+    assert restored.dipoles[0].D_Type == 'vertical'
+    assert restored.dipoles[0].D_strength == .001
+    assert restored.dipoles[0].length is None

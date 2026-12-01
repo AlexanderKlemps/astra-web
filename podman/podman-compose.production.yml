@@ -1,0 +1,42 @@
+x-logging: &logging
+  driver: journald
+
+services:
+  api:
+    environment:
+      SERVER_ROOT_PATH: /astra
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+    volumes:
+      - data:/app/data
+    # podman-compose translates these for single-host replicas, not Swarm.
+    deploy:
+      replicas: ${ASTRA_API_REPLICAS:-2}
+    mem_limit: ${ASTRA_API_MEMORY:-2G}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2).close()"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 30s
+    logging: *logging
+
+  nginx:
+    image: localhost/astra-web-nginx:podman
+    build:
+      context: ..
+      dockerfile: podman/nginx.Containerfile
+    networks:
+      - astra
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "${ASTRA_HTTP_BIND:-127.0.0.1}:${ASTRA_HTTP_PORT:-8081}:80"
+    restart: unless-stopped
+    logging: *logging
+
+volumes:
+  data:
+    external: true
+    name: ${ASTRA_DATA_VOLUME:?Set ASTRA_DATA_VOLUME to a provisioned Podman volume}

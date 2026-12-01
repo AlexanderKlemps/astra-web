@@ -10,6 +10,7 @@ import tempfile
 from fastapi import HTTPException
 from .schemas.io import SimulationInput, SimulationOutput
 from .schemas.tables import XYEmittanceTable, ZEmittanceTable
+from .screens import load_screen_output
 from astra_web.utils import get_env_var, _particle_paths, SIMULATION_DATA_PATH, load_particle_snapshots
 from ..generator.schemas.particles import Particles
 
@@ -78,9 +79,12 @@ def squash_particle_files(sim_id: str):
         temporary_path = Path(temporary.name)
     try:
         writer = None
+        particle_types = {name: int if name in {'species', 'status'} else float
+                          for name in Particles.model_fields}
         try:
             for file in particle_files:
-                df = pd.read_csv(file, sep=r"\s+", names=list(Particles.model_fields), engine="python")
+                df = pd.read_csv(file, sep=r"\s+", names=list(Particles.model_fields),
+                                 dtype=particle_types, engine="python")
                 df["snapshot_z"] = int(file.name.split(".")[1])
                 table = pa.Table.from_pandas(df, preserve_index=False)
                 if writer is None:
@@ -141,12 +145,14 @@ def load_simulation_output(path: str, sim_id: str) -> SimulationOutput:
         input_ini = f.read()
 
     snapshots = load_particle_snapshots(sim_id)
-    particles = [Particles(**snap.drop("snapshot_z", axis=1).to_dict("list")) for _, snap in snapshots.groupby("snapshot_z")]
+    particles = {identifier: Particles(**snap.drop("snapshot_z", axis=1).to_dict("list"))
+                 for identifier, snap in snapshots.groupby("snapshot_z")}
     return SimulationOutput(
         sim_id=sim_id,
         input_ini=input_ini,
         run_output=output,
-        particles=particles,
+        particles=list(particles.values()),
+        screens=load_screen_output(path, input_ini, particles),
         emittance_x=x_table,
         emittance_y=y_table,
         emittance_z=z_table,

@@ -4,14 +4,14 @@ import numpy as np
 from datetime import datetime
 from shortuuid import uuid
 from typing import Optional
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, Field, ConfigDict, FiniteFloat, field_validator
 from fastapi import HTTPException
 from astra_web.decorators.decorators import ini_exportable
 from astra_web.schemas import RequestModel
 from astra_web.utils import SIMULATION_DATA_PATH
 from astra_web.generator.schemas.particles import Particles
 from .run import SimulationRunSpecifications
-from .modules import Aperture, Solenoid, Cavity, Quadrupole
+from .modules import Aperture, Solenoid, Cavity, Quadrupole, Dipole
 from .space_charge import SpaceCharge
 from .tables import XYEmittanceTable, ZEmittanceTable
 
@@ -74,9 +74,38 @@ class SimulationOutputSpecification(RequestModel):
         validation_alias='generate_complete_particle_output',
         description='If true, the complete particle distribution is saved at z_phase different locations.'
     )
+    screen_positions: list[FiniteFloat] | None = Field(
+        default_factory=list,
+        max_length=500,
+        description='Additional longitudinal output positions in metres (ASTRA Screen). '
+                    'Sorted in increasing order; duplicate positions are removed. '
+                    'Positions must lie between z_start and z_stop and require '
+                    'generate_complete_particle_output=true. At most 500 positions. '
+                    'Null means no screens.',
+        json_schema_extra={'format': 'Unit: [m]'},
+    )
+
+    @field_validator('screen_positions', mode='before')
+    @classmethod
+    def normalize_no_screens(cls, value):
+        return [] if value is None else value
+
+    @field_validator('screen_positions')
+    @classmethod
+    def validate_screens(cls, value, info):
+        positions = sorted(set(value))
+        if positions and not info.data.get('PhaseS', True):
+            raise ValueError('screen_positions requires generate_complete_particle_output=true')
+        start, stop = info.data.get('ZSTART'), info.data.get('ZSTOP')
+        if start is not None and stop is not None and any(not start <= z <= stop for z in positions):
+            raise ValueError('screen_positions must lie between z_start and z_stop')
+        return positions
 
     def to_ini(self) -> str:
-        return "&OUTPUT" + self._to_ini() + "/"
+        settings = self._to_ini(exclude={'screen_positions'})
+        screens = ''.join(f'    Screen({index}) = {position}\n'
+                          for index, position in enumerate(self.screen_positions, start=1))
+        return "&OUTPUT" + settings + screens + "/"
 
 
 @ini_exportable
@@ -116,6 +145,10 @@ class SimulationInput(BaseModel):
         description='Specifications of quadrupoles existing in the simulation setup. If not specified differently, \
                 quadrupoles will be ordered by their z_center values.',
     )
+    dipoles: list[Dipole] = Field(
+        default_factory=list,
+        description='Analytical dipoles and finite-length correctors, ordered by minimum corner z plus z_offset.'
+    )
     apertures: list[Aperture] = Field(
         default_factory=list,
         description='Aperture geometries, ordered by longitudinal start position including z_offset.'
@@ -141,7 +174,7 @@ class SimulationInput(BaseModel):
                 "message": "Simulation ID already exists; choose a different sim_id.",
                 "sim_id": self.sim_id,
             })
-        any(self.sort_and_set_ids(s) for s in ['cavities', 'solenoids', 'quadrupoles', 'apertures'])
+        any(self.sort_and_set_ids(s) for s in ['cavities', 'solenoids', 'quadrupoles', 'dipoles', 'apertures'])
         with open(f"{self.run_dir}/input.json", "w") as f:
             data = {
                 "solenoid_strength": self.solenoids[0].MaxB if self.solenoids else None,
@@ -162,6 +195,7 @@ class SimulationInput(BaseModel):
         has_cavities = str(len(self.cavities) > 0).lower()
         has_solenoids = str(len(self.solenoids) > 0).lower()
         has_quadrupoles = str(len(self.quadrupoles) > 0).lower()
+        has_dipoles = str(bool(self.dipoles)).lower()
         has_apertures = str(bool(self.apertures)).lower()
         
         global_phase = self.run_specs.global_rf_phase_shift
@@ -169,13 +203,14 @@ class SimulationInput(BaseModel):
         cavity_str = f"&CAVITY\n    LEfield = {has_cavities}\n{global_phase_line}{''.join([c.to_ini() for c in self.cavities])}/"
         solenoid_str = f"&SOLENOID\n    LBfield = {has_solenoids}\n{''.join([s.to_ini() for s in self.solenoids])}/"
         quadrupole_str = f"&QUADRUPOLE\n    LQUAD= {has_quadrupoles}\n{''.join([q.to_ini() for q in self.quadrupoles])}/"
+        dipole_str = f"&DIPOLE\n    LDipole = {has_dipoles}\n{''.join(d.to_ini() for d in self.dipoles)}/"
         aperture_str = f"&APERTURE\n    LApert = {has_apertures}\n{''.join(a.to_ini() for a in self.apertures)}/"
         
         run_str = self.run_specs.to_ini()
         charge_str = self.space_charge.to_ini()
         output_str = self.output_specs.to_ini()
 
-        return "\n\n".join([run_str, output_str, charge_str, cavity_str, solenoid_str, quadrupole_str, aperture_str]) + "\n"
+        return "\n\n".join([run_str, output_str, charge_str, cavity_str, solenoid_str, quadrupole_str, dipole_str, aperture_str]) + "\n"
 
     @property
     def input_filename(self) -> str:
@@ -192,12 +227,29 @@ class SimulationInput(BaseModel):
         return ini_string
 
 
+class ScreenOutput(BaseModel):
+    position: float = Field(description='Requested longitudinal screen position in metres.')
+    actual_position: float | None = Field(
+        default=None, description='Saved longitudinal bunch position in metres, when available.'
+    )
+    particles: Particles | None = Field(
+        default=None,
+        description='Full particle distribution in the same ASTRA format as particles; '
+                    'null if ASTRA produced no distribution at this screen.',
+    )
+
+
 class SimulationOutput(BaseModel):
     sim_id: str
     input_ini: str
     run_output: str
     particles: Optional[list[Particles]] = Field(
         default=[Particles()]
+    )
+    screens: list[ScreenOutput] = Field(
+        default_factory=list,
+        description='Requested screens in increasing longitudinal order. '
+                    'Empty when no screens were requested.',
     )
     emittance_x: Optional[XYEmittanceTable] = Field(
         default=None,

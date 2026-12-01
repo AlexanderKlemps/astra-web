@@ -2,7 +2,7 @@
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.12606498.svg)](https://doi.org/10.5281/zenodo.12606498)
 
 # ASTRA Web API
-This repository contains an API wrapper for the well-known [ASTRA simulation code](https://www.desy.de/~mpyflo/) by
+This repository contains an API wrapper for the well-known [ASTRA simulation code](https://mpy.desy.de/astra/) by
 K. Floettmann (DESY Hamburg) based on the Python FastAPI package and Docker.
 
 # Startup
@@ -47,6 +47,13 @@ MPI is installed with debug symbols stripped; headers, manual pages, and
 pkg-config metadata are excluded. Runtime MPI plugins and help files remain.
 The proxy uses the official `nginx:stable-alpine` image instead of the larger
 default Debian variant.
+
+Both base-image recipes use the Linux downloads linked from the
+[current ASTRA page](https://mpy.desy.de/astra/). DESY's CMS names the serial and
+parallel executables `Astr.Astra` and the distribution generator
+`generato.generator`. The recipes save them as `/opt/astra/astra`,
+`/opt/astra/parallel_astra`, and `/opt/astra/generator`, respectively. Their
+download-stage `ASTRA_DOWNLOAD_ROOT` build argument selects the CMS content root.
 
 Build the base on the same Docker context used for the API build, from the
 repository root:
@@ -96,7 +103,7 @@ development Compose override; production runs without a file watcher.
 Python's base tag, Debian packages, and DESY download URLs are still mutable;
 this is not a fully reproducible OS/binary lock. An uncached base build requires
 network access and can retrieve newer ASTRA binaries. Both the base and API
-images contain ASTRA, so the [DESY redistribution terms](https://www.desy.de/~mpyflo/)
+images contain ASTRA, so the [DESY redistribution terms](https://mpy.desy.de/astra/)
 apply; building these images does not grant permission to redistribute them.
 
 MPI jobs run locally within each API container. Shared Compose sets
@@ -212,10 +219,11 @@ the API server; the converter does not upload particles. Use
 `--particle-id registered-id` to select a different registered distribution.
 
 The supported namelists are `NEWRUN`, `OUTPUT`, `CHARGE`, `CAVITY`, `SOLENOID`,
-`QUADRUPOLE`, and `APERTURE`. Parsing accepts case-insensitive names, `!` comments,
+`QUADRUPOLE`, `DIPOLE`, and `APERTURE`. Parsing accepts case-insensitive names, `!` comments,
 comma or whitespace separators, quoted strings, Fortran logical values and `D`/`E`
 exponents. Module assignments need individual positive indices such as `Phi(1)`;
-circular grid radii use two indices, `Ap_GR(aperture, radius)`. Array slices,
+circular grid radii use two indices, `Ap_GR(aperture, radius)`. Dipole corners
+use complex pairs `(transverse, z)` and fringe parameters use `D_Gap(edge, dipole)`. Array slices,
 repeated values, duplicate assignments/sections, and unsupported API settings
 produce an error. Disabled module sections become empty lists.
 Omitted settings use the API defaults, which may differ from native ASTRA defaults.
@@ -294,7 +302,7 @@ These sample values illustrate the format; they are not a validated cavity field
 profile. `z1` and `z2` are local field-map coordinates in metres, before applying
 `z_offset`. The phase advance per cell is `2*pi*n/m`. A negative `n` describes a backward
 wave. The header is metadata, not a field sample. See the
-[ASTRA manual, section 6.9](https://www.desy.de/~mpyflo/Astra_manual/Astra-Manual_V3.2.pdf).
+[ASTRA manual, section 6.9](https://mpy.desy.de/sites/sites_desygroups/sites_extern/site_mpy/content/e329535/e329667/Astra-Manual_V3.2.pdf).
 
 Both formats can be read and written through the same API model:
 
@@ -362,7 +370,7 @@ contours, including Fortran `D` exponents and `!`/`#` comments on import. Apertu
 tables do not take a traveling-wave header.
 
 Built-in geometries use `z_start < z_end` in metres and these case-insensitive
-types, following the [ASTRA manual, section 6.7](https://www.desy.de/~mpyflo/Astra_manual/Astra-Manual_V3.2.pdf):
+types, following the [ASTRA manual, section 6.7](https://mpy.desy.de/sites/sites_desygroups/sites_extern/site_mpy/content/e329535/e329667/Astra-Manual_V3.2.pdf):
 
 | Type | Geometry parameter, in millimetres |
 | --- | --- |
@@ -507,7 +515,7 @@ into this run setting, and simulation metadata records it in `input.json`.
 
 This does not convert measured RF-channel phase references or change
 `auto_phase`. Keep the selected phase convention consistent with your input;
-see the [ASTRA manual](https://www.desy.de/~mpyflo/Astra_manual/Astra-Manual_V3.2.pdf).
+see the [ASTRA manual](https://mpy.desy.de/sites/sites_desygroups/sites_extern/site_mpy/content/e329535/e329667/Astra-Manual_V3.2.pdf).
 
 ## Named simulations and particle snapshots
 
@@ -537,3 +545,129 @@ with the available run output instead of failing on a missing archive.
 Statistics require snapshots and return HTTP 409 with an explanation when none
 are available. Check `run.out` to distinguish a completed run from an ASTRA early
 stop; this fallback cannot reconstruct particle data ASTRA never produced.
+
+## Screen positions
+
+Add `output_specs.screen_positions` to a PUT or POST simulation request to save
+full particle distributions at additional longitudinal positions, in metres:
+
+```json
+{
+  "output_specs": {
+    "z_stop": 13.51,
+    "distribution_checkpoint_num": 1,
+    "screen_positions": [8.5, 2.5, 13.51]
+  }
+}
+```
+
+The API sorts this list, removes duplicate positions, and writes `Screen(1)`,
+`Screen(2)`, etc. in ASTRA's `&OUTPUT` namelist. Omit it, use `null`, or supply
+`[]` for no additional screens. Values must be finite and lie within
+`z_start` through `z_stop`, inclusive. A request can contain at most 500 screen
+positions, matching ASTRA's screen array capacity. Screens require
+`generate_complete_particle_output: true` (the default); combining screens
+with `false` returns HTTP 422.
+
+`GET /simulations/{sim_id}` and POST's immediate results include a `screens`
+list ordered by requested position. Each entry contains `position` (the
+requested position in metres), `actual_position` (the saved bunch position),
+and `particles` (the complete `Particles` object with `x`, `y`, `z`, `px`, `py`,
+`pz`, `t_clock`, `macro_charge`, `species`, and `status` arrays). For example,
+access the first screen's horizontal coordinates with
+`response["screens"][0]["particles"]["x"]`.
+
+The existing `particles` response list continues to include all saved
+distributions, including screens and regular checkpoints. Screen results use
+the same Parquet archive. Position matching uses ASTRA's retained Log file,
+with the distribution's bunch centre as a fallback; snapshot filename numbers
+are not assumed to be centimetres. If ASTRA never produces a requested
+screen, its entry has `particles: null` and `actual_position: null`.
+Runs without requested screens return `screens: []`.
+
+These are ASTRA distribution checkpoints with the existing particle coordinate
+conventions (including reference-relative longitudinal coordinates). They use
+ASTRA's default output mode; this does not enable `Local_emit` or model a
+camera image. See [ASTRA manual sections 4.12 and 6.2](https://mpy.desy.de/sites/sites_desygroups/sites_extern/site_mpy/content/e329535/e329667/Astra-Manual_V3.2.pdf).
+The input-file converter also imports indexed `Screen(n)` settings into
+`screen_positions`.
+
+
+## Dipoles and steering correctors
+
+Add `dipoles` to PUT or POST `/simulations`. The analytical model follows
+[ASTRA manual section 6.13](https://mpy.desy.de/sites/sites_desygroups/sites_extern/site_mpy/content/e329535/e329667/Astra-Manual_V3.2.pdf).
+A small-field rectangular dipole can represent a finite-length corrector:
+
+```json
+{
+  "dipoles": [
+    {
+      "type": "horizontal",
+      "length": 0.1,
+      "center": [0.0, 1.05],
+      "half_width": 0.02,
+      "field_strength": 0.001,
+      "fringe_taper_lengths": [0.005, 0.005]
+    }
+  ]
+}
+```
+
+`length` is the longitudinal distance between the nominal entrance and exit
+faces, in metres; fringes extend beyond them, so this is not necessarily the
+magnetic effective length. `center` is `[transverse, z]` in metres before offsets
+and rotations. The transverse coordinate is x for horizontal bending or y for
+vertical bending. The API derives four rectangular corner points at
+`z = center_z +/- length/2` and `transverse = center_transverse +/- half_width`.
+`half_width` bounds the transverse field-calculation region, not a physical
+aperture; omitted/null uses the API convenience default of **1.0 m**.
+
+For nonrectangular faces, provide `entrance_point_1`, `entrance_point_2`,
+`exit_point_1`, and `exit_point_2` instead of length/center/half_width.
+These points map to `D1`–`D4` as `[transverse, z]` in metres. `type` selects horizontal
+(x-z) or vertical (y-z) bending. The boundary order D1–D2–D4–D3 must be convex.
+`field_strength` maps to signed `D_strength` in tesla. A nonzero
+`bending_radius` (`D_radius`, metres) takes priority: ASTRA calculates the field
+from the reference-particle energy. Zero radius uses the supplied strength.
+
+`fringe_taper_lengths` maps to `D_Gap(1,i)` and `D_Gap(2,i)`, in metres.
+Omitted/null gaps use ASTRA's 0.05 m default for each edge. Unspecified strength
+uses ASTRA's zero-field default. Offsets `x_offset`, `y_offset`, `z_offset` are
+in metres; `xz_rotation`, `yz_rotation`, `xy_rotation` are in radians. Null
+optional values are omitted from the namelist; explicit zeros are preserved.
+
+The API sorts by minimum corner z plus z_offset, assigns IDs, and exports
+`&DIPOLE` with `LDipole=true`. Empty/omitted dipoles disable the section. No
+field-map files are needed. The converter preserves geometry and edge gaps.
+Validation checks finite values and convexity; it does not check fringe-field
+or cross-plane magnet overlap. These must satisfy ASTRA's restrictions. Loop
+scans and mapped dipole fields are outside this analytical model.
+
+
+## Podman deployment
+
+A separate Podman port lives in [podman/README.md](podman/README.md). It includes
+Containerfiles, shared/development/production Compose configurations, a base-image
+build/push helper, and isolated environment templates. The trial defaults to
+port 8081 with a separate Podman volume; Docker deployments remain independent.
+
+For local development, edit `podman/development.env` and use the existing shell
+profile loader from the repository root. First, build the ASTRA/MPI base once
+in the same Podman user's storage:
+
+```bash
+podman build --arch amd64 \
+  -f podman/images/astra-web.Containerfile \
+  -t localhost/astra-web-base:py314 podman/images
+```
+
+Then start the API:
+
+```bash
+envload podman-development
+podman compose up -d
+```
+
+The profile selects the Compose files, project and `podman-compose` provider.
+Development documentation is at `http://localhost:8082/docs`.

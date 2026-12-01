@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pydantic import AliasChoices, BaseModel, ValidationError
 
 from astra_web.simulation.schemas.io import SimulationOutputSpecification
-from astra_web.simulation.schemas.modules import Aperture, Cavity, Quadrupole, Solenoid
+from astra_web.simulation.schemas.modules import Aperture, Cavity, Dipole, Quadrupole, Solenoid
 from astra_web.simulation.schemas.run import SimulationRunSpecifications
 from astra_web.simulation.schemas.space_charge import SpaceCharge
 from astra_web.simulation.schemas.tables import ApertureTable, FieldTable
@@ -38,7 +38,7 @@ class Token(NamedTuple):
     line: int
 
 
-Scalar = str | int | float | bool
+Scalar = str | int | float | bool | tuple[float, float]
 Index = int | tuple[int, int] | None
 Section = dict[tuple[str, Index], Scalar]
 
@@ -96,7 +96,8 @@ def parse_namelists(text: str) -> dict[str, Section]:
 
     Names are case-insensitive. Supports ! comments, commas, Fortran D/E
     exponents, quoted strings with doubled quotes, and / or &END terminators.
-    Two indices are supported for APERTURE.Ap_GR only. Array slices, repeat
+    Two indices are supported for APERTURE.Ap_GR and DIPOLE.D_Gap. Dipole
+    corners accept Fortran complex pairs (transverse, z). Array slices, repeat
     counts, and implicit array assignments are rejected.
     """
     tokens = _tokens(text)
@@ -140,8 +141,8 @@ def parse_namelists(text: str) -> dict[str, Section]:
                     raise ConversionError(f"Line {index_token.line}: module index must be a positive integer")
                 index = int(index_token.text)
                 if pos < len(tokens) and tokens[pos].text == ",":
-                    if name != "aperture" or key != "ap_gr":
-                        raise ConversionError("Only &APERTURE.Ap_GR supports two indices")
+                    if (name, key) not in {("aperture", "ap_gr"), ("dipole", "d_gap")}:
+                        raise ConversionError("Only &APERTURE.Ap_GR and &DIPOLE.D_Gap support two indices")
                     take(value=",")
                     radius_index = take("number")
                     if not re.fullmatch(r"\+?\d+", radius_index.text) or int(radius_index.text) < 1:
@@ -149,7 +150,15 @@ def parse_namelists(text: str) -> dict[str, Section]:
                     index = (index, int(radius_index.text))
                 take(value=")")
             take(value="=")
-            value = _scalar(take())
+            if name == "dipole" and key in {"d1", "d2", "d3", "d4"}:
+                take(value="(")
+                transverse = _scalar(take("number"))
+                take(value=",")
+                longitudinal = _scalar(take("number"))
+                take(value=")")
+                value = (transverse, longitudinal)
+            else:
+                value = _scalar(take())
             if (key, index) in values:
                 raise ConversionError(f"Duplicate assignment {key} in &{name.upper()}")
             values[key, index] = value
@@ -226,6 +235,38 @@ def _modules(section: Section, name: str, model: type[BaseModel], flag: str,
     return modules
 
 
+def _dipoles(section: Section) -> list[dict]:
+    values = dict(section)
+    enabled = _boolean(values.pop(("ldipole", None), bool(values)), "&DIPOLE.LDipole")
+    if not enabled:
+        return []
+    if _boolean(values.pop(("loop", None), False), "&DIPOLE.Loop"):
+        raise ConversionError("&DIPOLE: Loop is not supported by the REST API")
+    indexed = {}
+    gaps = {}
+    for (key, index), value in values.items():
+        if key == "d_gap":
+            if not isinstance(index, tuple) or index[0] not in (1, 2):
+                raise ConversionError("&DIPOLE: D_Gap requires indices (edge, dipole), with edge 1 or 2")
+            edge, dipole = index
+            gaps.setdefault(dipole, {})[edge] = value
+            indexed.setdefault(dipole, {})
+        else:
+            if not isinstance(index, int):
+                raise ConversionError(f"&DIPOLE: {key} requires an explicit dipole index")
+            indexed.setdefault(index, {})[key] = value
+    if not indexed:
+        raise ConversionError("&DIPOLE: enabled but no module settings were supplied")
+    result = []
+    for index, settings in sorted(indexed.items()):
+        if index in gaps:
+            settings["d_gap"] = tuple(gaps[index].get(edge, 0.05) for edge in (1, 2))
+        module = _api_settings(settings, Dipole, "DIPOLE")
+        Dipole.model_validate(module)
+        result.append(module)
+    return result
+
+
 def _apertures(section: Section, source_dir: Path, field_map_dir: Path | None) -> list[dict]:
     values = dict(section)
     enabled = _boolean(values.pop(("lapert", None), bool(values)), "&APERTURE.LApert")
@@ -283,7 +324,7 @@ def convert_input(input_path: Path, *, field_map_dir: Path | None = None,
                   particle_id: str | None = None) -> dict:
     """Return a JSON-ready request without SimulationInput's filesystem side effects."""
     sections = parse_namelists(input_path.read_text(encoding="utf-8-sig"))
-    supported = {"newrun", "output", "charge", "cavity", "solenoid", "quadrupole", "aperture"}
+    supported = {"newrun", "output", "charge", "cavity", "solenoid", "quadrupole", "aperture", "dipole"}
     unknown = sections.keys() - supported
     if unknown:
         raise ConversionError(f"Namelists not supported by the REST API: {', '.join(sorted(unknown))}")
@@ -311,12 +352,24 @@ def convert_input(input_path: Path, *, field_map_dir: Path | None = None,
     run_specs["particle_file_name"] = particle_id
     SimulationRunSpecifications.model_validate(run_specs)
 
-    output = _scalars(sections.get("output", {}), "OUTPUT")
+    output_section = dict(sections.get("output", {}))
+    screens = []
+    for (key, index), value in list(output_section.items()):
+        if key == "screen":
+            if not isinstance(index, int):
+                raise ConversionError("&OUTPUT: Screen requires an explicit positive index")
+            screens.append(value)
+            del output_section[key, index]
+    output = _scalars(output_section, "OUTPUT")
     for key in ("high_res", "refs"):
         if key in output:
             _boolean(output[key], key)
     output_specs = _api_settings(output, SimulationOutputSpecification, "OUTPUT")
-    SimulationOutputSpecification.model_validate(output_specs)
+    if screens:
+        output_specs['screen_positions'] = screens
+    validated_output = SimulationOutputSpecification.model_validate(output_specs)
+    if screens:
+        output_specs['screen_positions'] = validated_output.screen_positions
 
     charge = _scalars(sections.get("charge", {}), "CHARGE")
     transition = charge.pop("l2d_3d", None)
@@ -333,6 +386,7 @@ def convert_input(input_path: Path, *, field_map_dir: Path | None = None,
     ]:
         result[target] = _modules(sections.get(name, {}), name.upper(), model, flag,
                                   field_key, input_path.parent, field_map_dir)
+    result["dipoles"] = _dipoles(sections.get("dipole", {}))
     result["apertures"] = _apertures(sections.get("aperture", {}), input_path.parent, field_map_dir)
     return result
 

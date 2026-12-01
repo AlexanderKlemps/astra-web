@@ -1,0 +1,24 @@
+examples
+tests
+venv
+.ipynb_checkpoints
+docker
+.venv
+__pycache__
+.pytest_cache
+.git
+.env
+.env.*
+data
+**/__pycache__
+**/*.pyc
+**/.ipynb_checkpoints
+
+# Local production credentials
+production.env
+
+# Machine profiles and all local environment files must stay out of build contexts.
+env_profiles
+**/*.env
+**/.env
+**/.env.*

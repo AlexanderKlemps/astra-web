@@ -29,9 +29,9 @@ def default_filename(timestamp) -> str:
 def _particle_paths(sim_id):
     # Match filenames, rather than splitting full paths (run names can contain dots).
     directory = Path(SIMULATION_DATA_PATH) / sim_id
-    return [str(path) for path in sorted(directory.glob("run.*.001"),
+    return [str(path) for path in sorted(directory.glob("run.*.*"),
                                          key=lambda p: p.name)
-            if re.fullmatch(r"run\.\d+\.001", path.name)]
+            if re.fullmatch(r"run\.[+-]?\d+\.\d{3}", path.name)]
 
 
 def load_particle_snapshots(sim_id: str) -> pd.DataFrame:

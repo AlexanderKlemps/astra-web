@@ -28,20 +28,22 @@ RUN curl --fail --show-error --location --retry 3 \
 
 FROM ${PYTHON_IMAGE} AS astra-download
 ARG TARGETARCH
+ARG ASTRA_DOWNLOAD_ROOT=https://mpy.desy.de/sites/sites_desygroups/sites_extern/site_mpy/content/e329535
 RUN test "${TARGETARCH}" = amd64 \
     && apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
+# DESY's CMS filenames differ from the executable names used by the API.
 RUN mkdir -p /opt/astra \
     && curl --fail --show-error --location --retry 3 \
-        https://www.desy.de/~mpyflo/Astra_for_64_Bit_Linux/generator \
+        "${ASTRA_DOWNLOAD_ROOT}/e329669/toggle_text329670/text329672/generato.generator" \
         --output /opt/astra/generator \
     && curl --fail --show-error --location --retry 3 \
-        https://www.desy.de/~mpyflo/Astra_for_64_Bit_Linux/Astra \
+        "${ASTRA_DOWNLOAD_ROOT}/e329669/toggle_text329670/text329671/Astr.Astra" \
         --output /opt/astra/astra \
     && curl --fail --show-error --location --retry 3 \
-        https://www.desy.de/~mpyflo/Parallel_Astra_for_Linux/Astra \
+        "${ASTRA_DOWNLOAD_ROOT}/e329700/toggle_text329701/text329702/Astr.Astra" \
         --output /opt/astra/parallel_astra \
     && chmod 755 /opt/astra/*
 
